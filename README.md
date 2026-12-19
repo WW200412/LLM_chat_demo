@@ -31,7 +31,6 @@ LLM_chat_demo/
 │   ├── main.py        # FastAPI：SSE 接口、会话、知识库、统计
 │   └── ui.py          # Streamlit 前端（只调后端，不直连模型）
 ├── tests/test_app.py  # 12 个离线单测
-├── web_chat/          # v1 单文件版（保留可运行）+ .env + .env.example
 ├── docs/面试八股.md    # 按本项目整理的面试问答
 ├── data/              # 运行时生成：chat.db、向量器、日志（已忽略）
 ├── Dockerfile
@@ -54,13 +53,10 @@ cd D:\总人工\LLM_chat_demo
 .\.venv\Scripts\python.exe -m streamlit run app\ui.py
 ```
 
-**方式三：v1 单文件版（最轻，只要 Streamlit，端口 8502）**
-
-双击 `web_chat\启动旧版.bat`，浏览器访问 `http://localhost:8502`；或手动 `streamlit run web_chat\web_chat.py --server.port 8502`。
 
 ## 密钥配置
 
-编辑 `web_chat\.env`（`app/config.py` 会自动读取该文件与根目录 `.env`）：
+在项目根目录新建 `.env`（`app/config.py` 只读这一个文件）：
 
 ```env
 DEEPSEEK_KEY=sk-你的密钥
