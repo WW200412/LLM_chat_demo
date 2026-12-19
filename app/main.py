@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from app import memory, rag, store
 from app.config import settings
-from app.llm import LLMClient, LLMError
+from app.llm import LLMClient, LLMError, Usage
 from app.logger import get_logger
 from app.tools import answer_with_tools
 
@@ -158,15 +158,19 @@ async def _chat_events(body: ChatIn):
         keep_recent=settings.keep_recent_messages,
     )
     store.add_message(session_id, "user", body.message)
-    if len(history) == 1:  # 首轮用首条消息当会话标题
+    if not history:  # 首轮：用首条消息当会话标题
         store.touch_session(session_id, title=body.message[:20])
 
-    answer, usage = "", {}
+    answer, usage, trace = "", {}, []
     try:
         if body.use_tools:
             outcome = await answer_with_tools(client, messages)
             answer = outcome["content"]
-            usage = outcome["usage"]
+            usage = Usage(
+                prompt_tokens=int(outcome["usage"].get("prompt_tokens", 0)),
+                completion_tokens=int(outcome["usage"].get("completion_tokens", 0)),
+            ).as_dict()
+            trace = outcome.get("trace", [])
             yield {"type": "delta", "content": answer}
         else:
             async for piece in client.stream(messages):
@@ -189,7 +193,7 @@ async def _chat_events(body: ChatIn):
                       tokens=usage.get("total_tokens", 0), cost=cost)
     await _maybe_summarize(client, session_id)
     await client.aclose()
-    yield {"type": "done", "usage": usage, "hits": hits,
+    yield {"type": "done", "usage": usage, "hits": hits, "trace": trace,
            "session_id": session_id, "content": answer}
 
 
