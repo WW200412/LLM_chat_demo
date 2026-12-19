@@ -1,11 +1,12 @@
 import streamlit as st
 import os
 import json
+from datetime import datetime
 from dotenv import load_dotenv
 import tiktoken
 import requests
 
-load_dotenv()
+load_dotenv(override=True)
 API_KEY = os.getenv("DEEPSEEK_KEY")
 BASE_URL = os.getenv("BASE_URL")
 MODEL_NAME = os.getenv("MODEL_NAME")
@@ -45,6 +46,9 @@ def save_history(data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 def stream_chat(messages):
+    if not API_KEY:
+        yield "❌ 未读取到 DEEPSEEK_KEY，请检查 web_chat/.env 配置。"
+        return
     headers = {
         "Authorization": f"Bearer {API_KEY}",
         "Content-Type": "application/json"
@@ -54,7 +58,22 @@ def stream_chat(messages):
         "messages": messages,
         "stream": True
     }
-    resp = requests.post(f"{BASE_URL}/chat/completions", headers=headers, json=payload, stream=True)
+    try:
+        resp = requests.post(
+            f"{BASE_URL}/chat/completions",
+            headers=headers,
+            json=payload,
+            stream=True,
+            timeout=(10, 120)
+        )
+    except requests.exceptions.Timeout:
+        yield "❌ 请求超时，请检查网络或稍后重试。"
+        return
+
+    if resp.status_code != 200:
+        yield f"❌ 接口调用失败（HTTP {resp.status_code}）：{resp.text[:300]}"
+        return
+
     for line in resp.iter_lines():
         if not line:
             continue
@@ -96,10 +115,14 @@ for msg in st.session_state.msg_list:
 
 user_input = st.chat_input("请输入消息...")
 if user_input:
-    sys_msg = role_prompt[select_role]
-    temp_msg = []
-    if sys_msg:
-        temp_msg.append({"role": "system", "content": sys_msg})
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    weekday = "一二三四五六日"[datetime.now().weekday()]
+    time_ctx = (
+        f"当前真实时间是 {now}，星期{weekday}（北京时间 UTC+8）。"
+        "用户询问时间、日期、星期等问题时，请直接以此为准回答，不要说无法获取实时时间。"
+    )
+    sys_msg = (role_prompt[select_role] + "\n" + time_ctx).strip()
+    temp_msg = [{"role": "system", "content": sys_msg}]
     temp_msg.extend(st.session_state.msg_list)
     temp_msg.append({"role": "user", "content": user_input})
     temp_msg = truncate_history(temp_msg)

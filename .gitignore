@@ -1,4 +1,29 @@
+# 密钥与隐私数据
 .env
+*.env.bak
 chat_history.json
+
+# 运行时数据（数据库、向量器、日志、上传的文档）
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python 缓存
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# 编辑器与系统杂项
+.vscode/
+.idea/
+*.log
+.DS_Store
+Thumbs.db

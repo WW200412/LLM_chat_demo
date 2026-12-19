@@ -1,1 +1,14 @@
-streamlitopenaipython-dotenv
+streamlit
+openai
+python-dotenv
+tiktoken
+requests
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+httpx
+numpy
+scikit-learn
+python-multipart
+pytest
