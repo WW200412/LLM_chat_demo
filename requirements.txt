@@ -12,3 +12,6 @@ numpy
 scikit-learn
 python-multipart
 pytest
+# LangGraph 最小 Tool Calling Agent
+langgraph>=1.0
+langchain-openai>=1.0

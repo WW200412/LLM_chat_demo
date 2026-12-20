@@ -30,8 +30,14 @@ LLM_chat_demo/
 │   ├── store.py       # SQLite：会话、消息、成本、知识块（WAL + RLock）
 │   ├── main.py        # FastAPI：SSE 接口、会话、知识库、统计
 │   └── ui.py          # Streamlit 前端（只调后端，不直连模型）
-├── tests/test_app.py  # 12 个离线单测
-├── docs/面试八股.md    # 按本项目整理的面试问答
+├── langgraph_agent/
+│   └── agent.py       # LangGraph 最小 Tool Calling Agent（查数据库 + 查文档）
+├── tests/
+│   ├── test_app.py    # 24 个离线单测（含 /chat 接口层）
+│   └── test_agent.py  # 7 个离线单测（图接线、工具只读校验）
+├── docs/
+│   ├── 面试八股.md      # 按本项目整理的面试问答
+│   └── MCP笔记.md       # MCP 官方文档两页速记
 ├── data/              # 运行时生成：chat.db、向量器、日志（已忽略）
 ├── Dockerfile
 ├── 启动.bat            # 一键：后端 + 前端
@@ -71,20 +77,64 @@ MODEL_NAME=deepseek-chat
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/health` | 健康检查（含密钥是否配置） |
-| POST | `/chat/stream` | SSE 流式对话，事件：meta / delta / done / error |
-| POST | `/chat` | 非流式对话（脚本、单测用） |
+| POST | `/chat` | 统一对话入口：`stream` 决定返回 JSON 还是 SSE |
+| POST | `/chat/stream` | 等价于 `/chat` + `stream=true`（兼容旧前端） |
 | GET/POST/DELETE | `/sessions`、`/sessions/{id}` | 会话管理 |
 | POST | `/rag/upload` | 上传 .txt/.md 入库 |
 | POST | `/rag/search` | 检索，返回片段 + 相关度 |
 | GET/DELETE | `/rag/docs` | 知识库文档列表/删除 |
 | GET | `/stats` | 累计 Token、成本、知识块数 |
 
+### `POST /chat` 请求体
+
+```jsonc
+{
+  "messages": [                       // 无状态模式：上下文完全由调用方给
+    {"role": "system",  "content": "你是简洁的中文助手"},
+    {"role": "user",    "content": "用一句话解释依赖注入"}
+  ],
+  "message": "…",                     // 有状态模式：只传这一条，服务端按 session_id 带历史
+  "session_id": 3,                    // 可选，有值时落库；无状态且不传则不建会话
+  "stream": false,                    // true → SSE；false → JSON
+  "use_rag": false,
+  "use_tools": false,
+  "role": "通用对话",                  // 通用对话 / 代码助手 / 简历优化助手
+  "timeout": 60,                      // 单次尝试超时（秒），0 < timeout ≤ 300
+  "max_retries": 2,                   // 超时/网络失败后的额外重试次数，0–3
+  "temperature": 0.7
+}
+```
+
+`messages` 与 `message` 二选一；`messages` 里必须有至少一条 `role=user`。返回：
+
+```jsonc
+{
+  "content": "…", "session_id": null,
+  "usage": {"prompt_tokens": 40, "completion_tokens": 22, "total_tokens": 62, "cost_cny": 0.000083, "retries": 0},
+  "hits": [], "trace": [], "model": "deepseek-chat", "stream": false, "latency_ms": 1104
+}
+```
+
+### 超时与重试（面试重点）
+
+- **单次尝试**用 `asyncio.wait_for(factory(), timeout=body.timeout)` 硬超时，不会一直挂着；
+- 只对**超时**和 `LLMError`（网络异常 / 429 / 5xx）重试，最多 `max_retries` 次，退避 `0.8 × 2^n`（上限 8s）；
+- **业务错误不重试**（参数错、鉴权错重试也没用），直接抛；
+- 每次重试**新建 LLMClient**，避免复用被 cancel 掉的连接池；
+- **流式只在「一个字都还没吐出去」时重试**，已经输出过内容再重试会造成用户看到重复文本；
+- 异常分层映射：超时 → `504`，上游失败 → `502`，未预期异常 → `500`，参数错 → `422`（自定义 `RequestValidationError` 处理器，把 Pydantic 报错压成一句人话）。
+
 示例：
 
 ```powershell
 curl.exe -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" `
   -d "{\"message\":\"LRU 和 FIFO 的区别\",\"use_rag\":true}"
+
+# 无状态 + 流式
+curl.exe -N -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" `
+  -d "{\"messages\":[{\"role\":\"user\",\"content\":\"说三句话\"}],\"stream\":true}"
 ```
+
 
 ## 关键设计
 
@@ -110,14 +160,41 @@ curl.exe -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" 
 
 > 实现细节：`st.rerun()` 会按数据库重绘消息，而命中片段与工具轨迹并不落库。因此前端用 `st.session_state.last_meta` 暂存本轮结果，重绘时按「会话 + 内容」匹配回填，刷新后气泡里的折叠区不会丢。
 
+## LangGraph 最小 Tool Calling Agent
+
+`langgraph_agent/agent.py` 用 LangGraph 手写了一张只有两个节点的图（不是 `create_react_agent` 一行糊过去），目的是能讲清 State / Node / Edge：
+
+```powershell
+python -m langgraph_agent.agent --graph                      # 打印图结构（Mermaid）
+python -m langgraph_agent.agent "数据库里一共有几个会话"        # 走 query_database
+python -m langgraph_agent.agent "知识库里 LRU 怎么定义"         # 走 query_docs
+```
+
+```
+__start__ ──► agent ──(有 tool_calls)──► tools ──┐
+                │                                │
+                └──(没有 tool_calls)──► __end__   └──► 回到 agent
+```
+
+- **State**：`AgentState` = `{messages, tool_steps}`。`messages` 用 `Annotated[..., add_messages]` 做 reducer——新消息**追加**而不是覆盖；`tool_steps` 普通字段，直接覆盖。
+- **Node**：两个函数。`agent_node` 把整段对话交给模型，`tools_node` 执行上一条消息里请求的所有工具，各返回「要更新的字段」。
+- **Edge**：`START→agent`、`tools→agent` 是固定边；`agent→tools/END` 是条件边，由 `route()` 函数按「最后一条是不是带 tool_calls 的 AIMessage」决定。
+
+两个工具：`query_database`（SQLite 只读，白名单校验 + 自动补 `LIMIT 20`，防注入防全表）、`query_docs`（复用项目的 TF-IDF 知识库检索）。`MAX_STEPS` 兜底，防止模型在工具里无限打转。
+
+## MCP 笔记
+
+`docs/MCP笔记.md`：MCP 的定义、Host/Client/Server 三角色、数据层与传输层、三大 server 原语（Tools/Resources/Prompts）与 client 原语（Sampling/Elicitation/Logging）、`initialize → tools/list → tools/call` 三步交互，以及「MCP 与 Function Calling 是互补而非竞争」的对照。内容按官方 Intro 与 Architecture 两页核对过。
+
 ## 测试
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
-# 12 passed
+# 31 passed
 ```
 
-覆盖切分、上下文预算、工具白名单、SQLite CRUD、RAG 检索命中、空密钥报错，全程离线不消耗额度。
+覆盖：文本切分、上下文预算、工具白名单、SQLite CRUD、RAG 检索命中、空密钥报错；`/chat` 参数校验 422、上游错误 502、超时 504、SSE 返回、重试成功与重试耗尽、业务错误不重试；LangGraph 图的单步回答、走工具再回到模型、`MAX_STEPS` 兜底。全部离线，不消耗额度。
+
 
 ## Docker
 
