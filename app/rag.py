@@ -150,10 +150,25 @@ def search(query: str, top_k: int | None = None, min_score: float = 0.05) -> lis
         result.append({
             "doc_name": item["doc_name"],
             "chunk_index": item["chunk_index"],
+            "citation": f"《{item['doc_name']}》第{item['chunk_index'] + 1}段",
             "content": item["content"],
             "score": round(score, 4),
         })
     return result
+
+
+def format_sources(hits: list[dict]) -> list[dict]:
+    """给界面用的召回来源（去掉向量等内部字段，只留可展示的）。"""
+    return [
+        {
+            "citation": h.get("citation") or f"《{h['doc_name']}》第{h['chunk_index'] + 1}段",
+            "doc_name": h["doc_name"],
+            "chunk_index": h["chunk_index"],
+            "score": h["score"],
+            "snippet": h["content"][:160],
+        }
+        for h in hits
+    ]
 
 
 def build_context_block(hits: list[dict]) -> str:

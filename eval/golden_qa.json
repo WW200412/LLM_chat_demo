@@ -1,0 +1,50 @@
+[
+  {
+    "id": "q1",
+    "question": "15 秒口播文案应该多少字？",
+    "expect_doc": "文案模板.md",
+    "expect_keywords": ["55", "65"]
+  },
+  {
+    "id": "q2",
+    "question": "字幕单行最多几个字，字号建议多少？",
+    "expect_doc": "剪辑规范.md",
+    "expect_keywords": ["14", "60"]
+  },
+  {
+    "id": "q3",
+    "question": "哪些绝对化用词不能用？",
+    "expect_doc": "文案模板.md",
+    "expect_keywords": ["最", "第一"]
+  },
+  {
+    "id": "q4",
+    "question": "BGM 音量应该压到多少？",
+    "expect_doc": "剪辑规范.md",
+    "expect_keywords": ["18"]
+  },
+  {
+    "id": "q5",
+    "question": "通勤穿搭账号每周要交付几条，脚本字数多少？",
+    "expect_doc": "剪映创作brief.md",
+    "expect_keywords": ["3", "110"]
+  },
+  {
+    "id": "q6",
+    "question": "30 秒种草文案的结构是什么？",
+    "expect_doc": "文案模板.md",
+    "expect_keywords": ["钩子", "场景", "收口"]
+  },
+  {
+    "id": "q7",
+    "question": "竖屏视频导出参数怎么设置？",
+    "expect_doc": "剪辑规范.md",
+    "expect_keywords": ["1080", "30"]
+  },
+  {
+    "id": "q8",
+    "question": "标题和封面文字的规则是什么？",
+    "expect_doc": "文案模板.md",
+    "expect_keywords": ["20", "12"]
+  }
+]

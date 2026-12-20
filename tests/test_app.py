@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app import memory, rag, store  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.llm import LLMClient, LLMError, Usage, count_tokens  # noqa: E402
-from app.tools import calculator, get_current_time, run_tool  # noqa: E402
+from app.tools import count_words, get_current_time, make_outline, run_tool, validate_args  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -64,15 +64,38 @@ def test_build_context_with_summary_and_rag():
     assert "检索增强生成" in msgs[0]["content"]
 
 
-def test_calculator_ok_and_blocked():
-    assert calculator("(12+8)*3/7") == "8.5714285714"
-    assert "计算失败" in calculator("__import__('os').system('dir')")
+def test_count_words_and_outline():
+    assert "口播约" in count_words("别买了，先看这个。")
+    assert "15 秒" in make_outline("平价通勤穿搭", 15, "种草")
+
+
+def test_validate_args_rejects_bad_input():
+    assert validate_args("count_words", {})[1]  # 缺必填
+    assert validate_args("count_words", {"text": "x", "extra": 1})[1]  # 多余字段
+    assert validate_args("search_knowledge_base", {"query": "字幕", "top_k": 9})[1]  # 越界
+    assert validate_args("make_outline",
+                         {"topic": "穿搭", "duration": 45, "style": "种草"})[1]  # 枚举外
+    cleaned, err = validate_args("make_outline",
+                                 {"topic": "穿搭", "duration": "30", "style": "vlog"})
+    assert not err and cleaned["duration"] == 30  # 字符串数字被宽容转换
 
 
 def test_tool_dispatch():
     assert "星期" in get_current_time()
-    assert run_tool("calculator", {"expression": "2**10"}) == "1024"
-    assert "未知工具" in run_tool("not_exist", {})
+    assert run_tool("get_current_time", {}).ok
+    assert run_tool("count_words", {"text": "你好世界"}).ok
+    bad = run_tool("not_exist", {})
+    assert not bad.ok and "未知工具" in bad.error
+
+
+def test_read_local_doc_whitelist(tmp_path):
+    """防越权：只允许读 knowledge/ 下的文件，禁止目录穿越。"""
+    ok = run_tool("read_local_doc", {"filename": "文案模板.md"})
+    assert ok.ok and "钩子" in ok.output
+    blocked = run_tool("read_local_doc", {"filename": "../.env"})
+    assert not blocked.ok and "路径" in blocked.error
+    missing = run_tool("read_local_doc", {"filename": "根本没有.md"})
+    assert not missing.ok and "文件不存在" in missing.error
 
 
 def test_store_crud():
@@ -152,7 +175,7 @@ def test_chat_role_whitelist():
 def test_chat_ok(monkeypatch):
     tc, m = _api()
 
-    async def fake_answer(body):
+    async def fake_answer(body, tr=None):
         return {"content": "你好呀", "session_id": None,
                 "usage": {"total_tokens": 3, "cost_cny": 0.0}, "hits": [], "trace": []}
 
@@ -168,7 +191,7 @@ def test_chat_ok(monkeypatch):
 def test_chat_maps_llm_error_to_502(monkeypatch):
     tc, m = _api()
 
-    async def boom(body):
+    async def boom(body, tr=None):
         raise LLMError("HTTP 429: rate limited")
 
     monkeypatch.setattr(m, "_answer", boom)
@@ -180,7 +203,7 @@ def test_chat_maps_llm_error_to_502(monkeypatch):
 def test_chat_maps_timeout_to_504(monkeypatch):
     tc, m = _api()
 
-    async def slow(body):
+    async def slow(body, tr=None):
         raise m.UpstreamTimeout("上游 0.1s 内未响应")
 
     monkeypatch.setattr(m, "_answer", slow)
@@ -191,7 +214,7 @@ def test_chat_maps_timeout_to_504(monkeypatch):
 def test_chat_stream_returns_sse(monkeypatch):
     tc, m = _api()
 
-    async def fake_stream(body):
+    async def fake_stream(body, tr=None):
         yield m._event({"type": "delta", "content": "流式"})
 
     monkeypatch.setattr(m, "_stream", fake_stream)
@@ -230,14 +253,14 @@ def test_with_retry_raises_504_after_exhausted():
 def test_prepare_creates_session_for_stateful_mode():
     """回归：只传 message 且不带 session_id 时必须自动建会话，否则消息无处落库。"""
     _, m = _api()
-    _, sid, _, _ = m._prepare(m.ChatRequest(message="只有一条 message"))
+    _, sid, _, _, _ = m._prepare(m.ChatRequest(message="只有一条 message"))
     assert sid is not None
 
 
 def test_prepare_stateless_does_not_create_session():
     _, m = _api()
     body = m.ChatRequest(messages=[{"role": "user", "content": "无状态"}])
-    _, sid, _, _ = m._prepare(body)
+    _, sid, _, _, _ = m._prepare(body)
     assert sid is None
 
 

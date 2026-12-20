@@ -47,6 +47,27 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_msg_session ON messages(session_id);
             CREATE INDEX IF NOT EXISTS idx_chunk_doc ON chunks(doc_name);
+            CREATE TABLE IF NOT EXISTS tool_calls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER,
+                trace_id TEXT,
+                step INTEGER DEFAULT 0,
+                tool TEXT NOT NULL,
+                args TEXT,
+                ok INTEGER DEFAULT 1,
+                output TEXT,
+                error TEXT,
+                latency_ms INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL DEFAULT 'preference',
+                content TEXT NOT NULL,
+                session_id INTEGER,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tool_session ON tool_calls(session_id);
             """
         )
 
@@ -130,6 +151,84 @@ def delete_session(session_id: int) -> None:
     with _LOCK, _connect() as conn:
         conn.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
         conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+
+
+# ---------------- 工具调用记录（给界面和评测用） ----------------
+
+def add_tool_call(session_id: int | None, trace_id: str, step: int, tool: str,
+                  args: dict | str, ok: bool, output: str = "",
+                  error: str = "", latency_ms: int = 0) -> int:
+    import json as _json
+    args_text = args if isinstance(args, str) else _json.dumps(args, ensure_ascii=False)
+    with _LOCK, _connect() as conn:
+        cur = conn.execute(
+            """INSERT INTO tool_calls(session_id, trace_id, step, tool, args, ok, output,
+                                      error, latency_ms, created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (session_id, trace_id, step, tool, args_text, 1 if ok else 0,
+             output[:2000], error[:500], latency_ms, _now()),
+        )
+        return int(cur.lastrowid)
+
+
+def list_tool_calls(session_id: int | None = None, limit: int = 50) -> list[dict]:
+    with _LOCK, _connect() as conn:
+        if session_id is None:
+            rows = conn.execute(
+                "SELECT * FROM tool_calls ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM tool_calls WHERE session_id=? ORDER BY id DESC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def tool_stats() -> dict:
+    with _LOCK, _connect() as conn:
+        row = conn.execute(
+            """SELECT COUNT(*) AS total, COALESCE(SUM(ok),0) AS ok,
+                      COALESCE(AVG(latency_ms),0) AS avg_latency FROM tool_calls"""
+        ).fetchone()
+    total = row["total"] or 0
+    return {
+        "total": total,
+        "ok": row["ok"] or 0,
+        "success_rate": round((row["ok"] or 0) / total, 4) if total else 0.0,
+        "avg_latency_ms": round(row["avg_latency"] or 0, 1),
+    }
+
+
+# ---------------- 长期记忆 ----------------
+
+def add_memory(content: str, kind: str = "preference", session_id: int | None = None) -> int:
+    with _LOCK, _connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO memories(kind, content, session_id, created_at) VALUES(?,?,?,?)",
+            (kind, content.strip(), session_id, _now()),
+        )
+        return int(cur.lastrowid)
+
+
+def list_memories(limit: int = 200) -> list[dict]:
+    with _LOCK, _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM memories ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def delete_memory(memory_id: int) -> int:
+    with _LOCK, _connect() as conn:
+        cur = conn.execute("DELETE FROM memories WHERE id=?", (memory_id,))
+        return cur.rowcount
+
+
+def memory_exists(content: str) -> bool:
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT id FROM memories WHERE content=?", (content,)).fetchone()
+    return row is not None
 
 
 def stats() -> dict:

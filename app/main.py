@@ -4,13 +4,13 @@ import json
 import time
 from typing import List, Literal, Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
-from app import memory, rag, store
+from app import memory, memory_store, rag, store, trace as tracing
 from app.config import settings
 from app.llm import LLMClient, LLMError, Usage
 from app.logger import get_logger
@@ -24,6 +24,11 @@ app.add_middleware(
 store.init_db()
 
 ROLE_PROMPTS = {
+    "创作助手": (
+        "你是剪映/CapCut 的创作助手，帮用户写短视频脚本、文案和分镜。"
+        "需要结构时先调用 make_outline 拿骨架，需要核对资料时调用 search_knowledge_base，"
+        "引用知识库内容必须标注《文档名》第 N 段，不要编造没有依据的规则。"
+    ),
     "通用对话": "你是一个严谨、乐于助人的中文 AI 助手，回答简洁准确。",
     "代码助手": "你是专业 Python 开发助手，回答简洁，直接给可运行代码并说明关键点。",
     "简历优化助手": "你是求职简历优化顾问，帮用户把经历改写成量化、可验证的简历条目。",
@@ -84,7 +89,9 @@ class ChatResponse(BaseModel):
     session_id: Optional[int] = None
     usage: dict = Field(default_factory=dict)
     hits: list = Field(default_factory=list)
+    memories: list = Field(default_factory=list)
     trace: list = Field(default_factory=list)
+    trace_id: str = ""
     model: str = ""
     stream: bool = False
     latency_ms: int = 0
@@ -167,6 +174,68 @@ def rag_search(body: RagQueryIn) -> List[dict]:
     return rag.search(body.query, top_k=body.top_k)
 
 
+# ---------------- 长期记忆 ----------------
+
+class MemoryIn(BaseModel):
+    content: str = Field(min_length=4, max_length=200)
+    kind: Literal["preference", "creation", "fact"] = "preference"
+    session_id: Optional[int] = None
+
+
+@app.get("/memory")
+def memory_list() -> dict:
+    return {
+        "backend": memory_store.backend(),
+        "count": memory_store.count(),
+        "items": store.list_memories(limit=100),
+    }
+
+
+@app.post("/memory")
+def memory_add(body: MemoryIn) -> dict:
+    mid = memory_store.add(body.content, kind=body.kind, session_id=body.session_id)
+    if mid is None:
+        return {"created": False, "reason": "内容太短或已存在"}
+    return {"created": True, "id": mid}
+
+
+@app.delete("/memory/{memory_id}")
+def memory_delete(memory_id: int) -> dict:
+    return {"deleted": store.delete_memory(memory_id)}
+
+
+@app.post("/memory/recall")
+def memory_recall(body: RagQueryIn) -> List[dict]:
+    return memory_store.recall(body.query, top_k=body.top_k)
+
+
+# ---------------- 工具调用记录 / trace / 评测 ----------------
+
+@app.get("/tools/calls")
+def tools_calls(session_id: Optional[int] = None, limit: int = 50) -> List[dict]:
+    return store.list_tool_calls(session_id=session_id, limit=limit)
+
+
+@app.get("/tools/stats")
+def tools_stats() -> dict:
+    return store.tool_stats()
+
+
+@app.get("/trace/{trace_id}")
+def get_trace(trace_id: str) -> dict:
+    item = tracing.load(trace_id)
+    if not item:
+        raise HTTPException(404, f"没有找到 trace {trace_id}（只保留本地 JSONL 日志中的记录）")
+    return item
+
+
+@app.get("/eval")
+def run_eval() -> dict:
+    from app.eval import run_offline
+
+    return run_offline()
+
+
 # ---------------- 对话：超时 + 重试 + 异常分层 ----------------
 
 
@@ -198,10 +267,25 @@ async def _with_retry(factory, body: ChatRequest, label: str = "chat"):
     raise last  # type: ignore[misc]
 
 
-def _prepare(body: ChatRequest) -> tuple[list[dict], Optional[int], dict, list[dict]]:
-    """组上下文，返回 (发给模型的 messages, session_id, session, rag 命中)。"""
+def _prepare(body: ChatRequest, tr: tracing.Trace | None = None
+             ) -> tuple[list[dict], Optional[int], dict, list[dict], list[dict]]:
+    """组上下文，返回 (messages, session_id, session, rag 命中, 长期记忆命中)。"""
     hits = rag.search(body.query) if body.use_rag else []
+    mem_hits = memory_store.recall(body.query, top_k=3)
+    if tr:
+        tr.add("rag.search", enabled=body.use_rag, hits=len(hits),
+               citations=[h.get("citation") for h in hits])
+        tr.add("memory.recall", hits=len(mem_hits),
+               items=[h["content"][:40] for h in mem_hits])
+
+    parts = []
     context_block = rag.build_context_block(hits) if hits else ""
+    if context_block:
+        parts.append(f"【知识库检索结果】回答时优先依据下列内容，并用《文档名》第N段标注出处：\n{context_block}")
+    mem_block = memory_store.build_block(mem_hits)
+    if mem_block:
+        parts.append(f"【用户的长期记忆（跨会话偏好/历史需求）】参考但不要机械复述：\n{mem_block}")
+    extra_context = "\n\n".join(parts)
 
     session_id, session, history = body.session_id, {}, []
     # 有状态模式（只传 message）必须保证有会话：不传就新建，否则消息无处落库
@@ -217,20 +301,44 @@ def _prepare(body: ChatRequest) -> tuple[list[dict], Optional[int], dict, list[d
             (m["content"] for m in raw if m["role"] == "system"),
             ROLE_PROMPTS[body.role],
         )
+        if extra_context:
+            system_prompt = f"{system_prompt}\n\n{extra_context}"
         convo = [m for m in raw if m["role"] != "system"]
-        if context_block:
-            convo[0]["content"] = f"{context_block}\n\n{convo[0]['content']}"
         messages = [{"role": "system", "content": system_prompt}, *convo]
     else:
         messages = memory.build_context(
             ROLE_PROMPTS[body.role],
             [*history, {"role": "user", "content": body.query}],
             summary=session.get("summary"),
-            extra_context=context_block,
+            extra_context=extra_context,
             max_tokens=settings.max_context_tokens,
             keep_recent=settings.keep_recent_messages,
         )
-    return messages, session_id, session, hits
+    return messages, session_id, session, hits, mem_hits
+
+
+def _tool_tracer(session_id: Optional[int], tr: tracing.Trace | None):
+    """把每次工具调用同时写进 trace（排查链路）和 tool_calls 表（界面展示/评测）。"""
+    def _on_trace(result) -> None:
+        if tr:
+            tr.add("tool.call", tool=result.tool, args=result.args, ok=result.ok,
+                   latency_ms=result.latency_ms, error=result.error,
+                   duplicate=result.duplicate)
+        store.add_tool_call(
+            session_id=session_id,
+            trace_id=tr.id if tr else "",
+            step=result.step, tool=result.tool, args=result.args, ok=result.ok,
+            output=result.output, error=result.error, latency_ms=result.latency_ms,
+        )
+        if result.ok and result.tool == "make_outline":
+            args = result.args
+            memory_store.remember_creation_need(
+                topic=str(args.get("topic", "")),
+                duration=int(args.get("duration", 0) or 0),
+                style=str(args.get("style", "")),
+                session_id=session_id,
+            )
+    return _on_trace
 
 
 def _persist(session_id: Optional[int], body: ChatRequest, answer: str, usage: dict) -> None:
@@ -242,17 +350,24 @@ def _persist(session_id: Optional[int], body: ChatRequest, answer: str, usage: d
     store.add_message(session_id, "user", body.query)
     store.add_message(session_id, "assistant", answer,
                       tokens=usage.get("total_tokens", 0), cost=usage.get("cost_cny", 0.0))
+    # 长期记忆：从用户原话里抽偏好（规则匹配，零成本）
+    written = memory_store.remember_from_user_text(body.query, session_id)
+    if written:
+        log.info("本轮写入长期记忆 %s 条：%s", len(written), written)
 
 
-async def _answer(body: ChatRequest) -> dict:
+async def _answer(body: ChatRequest, tr: tracing.Trace | None = None) -> dict:
     """非流式完整回答，带超时重试。"""
-    messages, session_id, session, hits = _prepare(body)
+    messages, session_id, session, hits, mem_hits = _prepare(body, tr)
 
     if body.use_tools:
+        on_trace = _tool_tracer(session_id, tr)
+
         async def call_tools():
             client = LLMClient()
             try:
-                return await answer_with_tools(client, [m.copy() for m in messages])
+                return await answer_with_tools(client, [m.copy() for m in messages],
+                                               on_trace=on_trace)
             finally:
                 await client.aclose()
 
@@ -262,6 +377,10 @@ async def _answer(body: ChatRequest) -> dict:
             completion_tokens=int(outcome["usage"].get("completion_tokens", 0)),
         ).as_dict()
         answer, trace = outcome["content"], outcome.get("trace", [])
+        if tr:
+            tr.add("tools.summary", steps=outcome.get("steps"), ok=outcome.get("tool_ok"),
+                   total=outcome.get("tool_total"),
+                   max_steps_reached=outcome.get("max_steps_reached", False))
     else:
         async def call_llm():
             client = LLMClient()
@@ -282,25 +401,29 @@ async def _answer(body: ChatRequest) -> dict:
         finally:
             await client.aclose()
     return {"content": answer, "session_id": session_id, "usage": usage,
-            "hits": hits, "trace": trace}
+            "hits": hits, "memories": mem_hits, "trace": trace}
 
 
 def _event(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
-async def _stream(body: ChatRequest):
+async def _stream(body: ChatRequest, tr: tracing.Trace | None = None):
     """SSE 生成器：meta → delta… → done / error。"""
-    messages, session_id, session, hits = _prepare(body)
-    yield _event({"type": "meta", "session_id": session_id})
+    messages, session_id, session, hits, mem_hits = _prepare(body, tr)
+    yield _event({"type": "meta", "session_id": session_id,
+                  "trace_id": tr.id if tr else ""})
     answer, usage, trace = "", {}, []
 
     try:
         if body.use_tools:
+            on_trace = _tool_tracer(session_id, tr)
+
             async def call_tools():
                 client = LLMClient()
                 try:
-                    return await answer_with_tools(client, [m.copy() for m in messages])
+                    return await answer_with_tools(client, [m.copy() for m in messages],
+                                                   on_trace=on_trace)
                 finally:
                     await client.aclose()
 
@@ -366,8 +489,9 @@ async def _stream(body: ChatRequest):
         return
 
     _persist(session_id, body, answer, usage)
-    yield _event({"type": "done", "usage": usage, "hits": hits, "trace": trace,
-                  "session_id": session_id, "content": answer})
+    yield _event({"type": "done", "usage": usage, "hits": hits, "memories": mem_hits,
+                  "trace": trace, "session_id": session_id, "content": answer,
+                  "trace_id": tr.id if tr else ""})
 
 
 @app.exception_handler(RequestValidationError)
@@ -390,20 +514,22 @@ async def _on_http_error(request, exc: HTTPException) -> JSONResponse:
 
 
 @app.post("/chat", response_model=None)
-async def chat(body: ChatRequest):
+async def chat(body: ChatRequest, response: Response):
     """统一对话入口：`stream=false` 返回 JSON，`stream=true` 返回 SSE。"""
     started = time.perf_counter()
+    tr = tracing.start("/chat")
 
     if body.stream:
+        response.headers["X-Trace-Id"] = tr.id
         return StreamingResponse(
-            _stream(body),
+            _stream(body, tr),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
-                     "Connection": "keep-alive"},
+                     "X-Trace-Id": tr.id, "Connection": "keep-alive"},
         )
 
     try:
-        data = await _answer(body)
+        data = await _answer(body, tr)
     except UpstreamTimeout as exc:
         raise HTTPException(504, str(exc)) from exc
     except LLMError as exc:
@@ -413,9 +539,13 @@ async def chat(body: ChatRequest):
     except Exception as exc:
         log.exception("chat 未预期异常")
         raise HTTPException(500, f"服务内部错误：{type(exc).__name__}") from exc
+    finally:
+        tracing.finish(tr)
 
+    response.headers["X-Trace-Id"] = tr.id
     return ChatResponse(
         **data,
+        trace_id=tr.id,
         model=settings.model_name,
         stream=False,
         latency_ms=int((time.perf_counter() - started) * 1000),
